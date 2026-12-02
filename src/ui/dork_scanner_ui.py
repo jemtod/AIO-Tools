@@ -10,10 +10,36 @@ from PyQt6.QtWidgets import (
     QInputDialog, QProgressBar, QApplication, QMenu
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
-from tools import DorkScanner, FastScanner
+from src.tools import DorkScanner, FastScanner
 from datetime import datetime
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import csv
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+class NetworkOperationThread(QThread):
+    """Execute one blocking network operation without freezing the GUI."""
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    progress = pyqtSignal(int, int, str)
+
+    def __init__(self, operation, cancellable=False):
+        super().__init__()
+        self.operation = operation
+        self.cancellable = cancellable
+        self.cancel_event = threading.Event()
+
+    def run(self):
+        try:
+            if self.cancellable:
+                self.succeeded.emit(self.operation(self.cancel_event, self.progress.emit))
+            else:
+                self.succeeded.emit(self.operation())
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+    def cancel(self):
+        self.cancel_event.set()
 
 
 class ScanWorkerThread(QThread):
@@ -139,7 +165,8 @@ class SQLiScannerThread(QThread):
 class URLScannerThread(QThread):
     """Worker thread for scanning URLs for vulnerabilities"""
     progress_update = pyqtSignal(str)
-    vulnerable_found = pyqtSignal(str)  # Emit individual vulnerable URL
+    vulnerable_found = pyqtSignal(dict)  # Confirmed result with evidence
+    potential_found = pyqtSignal(dict)  # Potential/indeterminate result for review
     clean_found = pyqtSignal(str)  # Emit individual clean URL
     scan_complete = pyqtSignal(dict)
     error_occurred = pyqtSignal(str)
@@ -150,6 +177,7 @@ class URLScannerThread(QThread):
         self.urls = urls
         self.running = True
         self.vulnerable_urls = []
+        self.potential_results = []
         self.clean_urls = []
         self.batch_size = 50  # Process in batches to prevent memory issues
     
@@ -178,22 +206,27 @@ class URLScannerThread(QThread):
                         futures[future] = (url, url_num)
                     
                     # Collect results as they complete
-                    for future in futures:
+                    for future in as_completed(futures):
                         if not self.running:
                             break
                         
                         try:
-                            is_vulnerable = future.result(timeout=10)
+                            finding = future.result()
                             url, url_num = futures[future]
-                            
-                            if is_vulnerable:
+                            finding['url'] = url
+
+                            if finding['status'] == 'confirmed':
                                 self.vulnerable_urls.append(url)
-                                self.vulnerable_found.emit(url)
-                                status = "VULNERABLE"
-                            else:
+                                self.vulnerable_found.emit(finding)
+                                status = "CONFIRMED"
+                            elif finding['status'] == 'not_detected':
                                 self.clean_urls.append(url)
                                 self.clean_found.emit(url)
-                                status = "CLEAN"
+                                status = "NO FINDING"
+                            else:
+                                self.potential_results.append(finding)
+                                self.potential_found.emit(finding)
+                                status = finding['status'].upper()
                             
                             percentage = int((url_num / total) * 100)
                             progress_msg = f"[{percentage}%] ({url_num}/{total}) {status}: {url[:50]}"
@@ -203,7 +236,12 @@ class URLScannerThread(QThread):
                             url, url_num = futures[future]
                             percentage = int((url_num / total) * 100)
                             self.progress_update.emit(f"[{percentage}%] ({url_num}/{total}) ERROR: {url[:40]}")
-                            self.clean_urls.append(url)
+                            finding = {
+                                'url': url, 'status': 'inconclusive', 'confidence': 'none',
+                                'evidence': [], 'error': str(e),
+                            }
+                            self.potential_results.append(finding)
+                            self.potential_found.emit(finding)
                 
                 # More sleep between batches for UI responsiveness
                 if batch_end < total and self.running:
@@ -212,6 +250,7 @@ class URLScannerThread(QThread):
             # Emit complete results
             results = {
                 'vulnerable': self.vulnerable_urls,
+                'potential': self.potential_results,
                 'clean': self.clean_urls,
                 'total': total
             }
@@ -220,37 +259,50 @@ class URLScannerThread(QThread):
         except Exception as e:
             self.error_occurred.emit(f"Scan error: {str(e)}")
     
-    def _scan_single_url(self, url: str, url_num: int, total: int) -> bool:
-        """Scan single URL for SQL injection vulnerability with aggressive testing"""
+    def _scan_single_url(self, url: str, url_num: int, total: int) -> dict:
+        """Return a tri-state result with confidence and evidence."""
         try:
-            # Stage 1: Pattern-based quick check
             pattern_result = self.scanner.detect_sql_injection_patterns(url)
             risk_level = pattern_result.get('risk_level', 'Very Low')
-            
-            is_vulnerable = False
-            
-            # Stage 2: Always test payloads on URLs with parameters (no matter risk level)
-            if '?' in url:
-                try:
-                    payload_result = self.scanner.test_sql_injection_payloads(url)
-                    if payload_result.get('vulnerable', False):
-                        is_vulnerable = True
-                except:
-                    pass
-            
-            # Stage 3: Response error checking for High risk URLs
-            if not is_vulnerable and risk_level == "High":
-                try:
-                    error_result = self.scanner.check_sql_errors(url)
-                    if error_result.get('has_sql_errors', False):
-                        is_vulnerable = True
-                except:
-                    pass
-            
-            return is_vulnerable
-        
-        except Exception:
-            return False
+            payload_result = self.scanner.test_sql_injection_payloads(url)
+            evidence = list(payload_result.get('evidence', []))
+            status = payload_result.get('status', 'not_testable')
+            confidence = payload_result.get('confidence', 'none')
+
+            if status not in {
+                'confirmed', 'potential', 'inconclusive', 'not_testable', 'not_detected'
+            }:
+                if pattern_result.get('issues'):
+                    status = 'indication'
+                    confidence = 'low'
+                    evidence.append({'type': 'url_pattern', 'details': pattern_result['issues']})
+                else:
+                    status = 'not_detected'
+
+            if status in {'not_testable', 'not_detected'} and pattern_result.get('issues'):
+                status = 'indication'
+                confidence = 'low'
+                evidence.append({'type': 'url_pattern', 'details': pattern_result['issues']})
+
+            if risk_level == 'High' and status not in {'confirmed', 'potential'}:
+                error_result = self.scanner.check_sql_errors(url)
+                if error_result.get('has_sql_errors'):
+                    if status == 'not_detected':
+                        status = 'indication'
+                        confidence = 'low'
+                    evidence.extend(error_result.get('evidence', []))
+
+            return {
+                'url': url,
+                'status': status,
+                'confidence': confidence,
+                'evidence': evidence,
+            }
+        except Exception as exc:
+            return {
+                'url': url, 'status': 'inconclusive', 'confidence': 'none',
+                'evidence': [], 'error': str(exc),
+            }
     
     def stop(self):
         """Stop scanning"""
@@ -336,7 +388,9 @@ class DorkScannerUI(QWidget):
         self.file_loader_thread = None  # Thread for loading URLs from file
         self.loaded_urls = []  # Store loaded URLs from file
         self.current_vulnerable_urls = []  # Store current vulnerable results
+        self.current_potential_urls = []
         self.current_clean_urls = []  # Store current clean results
+        self._network_operation_worker = None
         self._setup_logger_callbacks()
         self.init_ui()
     
@@ -357,6 +411,42 @@ class DorkScannerUI(QWidget):
         self.scanner.logger.on_log = on_log
         self.scanner.logger.on_progress = on_progress
         self.scanner.logger.on_complete = on_complete
+
+    def _run_network_operation(self, operation, on_success, on_error, cancellable=False):
+        """Run one network operation in a retained Qt worker."""
+        if self._network_operation_worker and self._network_operation_worker.isRunning():
+            QMessageBox.information(self, "Operation in progress", "Wait for the current network check to finish.")
+            return
+        worker = NetworkOperationThread(operation, cancellable=cancellable)
+        self._network_operation_worker = worker
+        worker.succeeded.connect(on_success)
+        worker.failed.connect(on_error)
+        worker.progress.connect(self._update_network_progress)
+        worker.finished.connect(lambda: setattr(self, "_network_operation_worker", None))
+        worker.finished.connect(lambda: self.fast_cancel_button.setEnabled(False)
+                                if hasattr(self, 'fast_cancel_button') else None)
+        if hasattr(self, 'fast_cancel_button'):
+            self.fast_cancel_button.setEnabled(cancellable)
+        worker.start()
+
+    def _update_network_progress(self, current, total, message):
+        if hasattr(self, 'fast_stats_label') and message:
+            self.fast_stats_label.setText(f"Status: {message}")
+
+    def _cancel_network_operation(self):
+        worker = self._network_operation_worker
+        if worker is None or not worker.isRunning():
+            return
+        worker.cancel()
+        if hasattr(self, 'fast_cancel_button'):
+            self.fast_cancel_button.setEnabled(False)
+        if hasattr(self, 'fast_stats_label'):
+            self.fast_stats_label.setText("Status: Stopping after active requests finish...")
+
+    def _on_fast_network_error(self, error):
+        self._log_fast(f"ERROR: {error}")
+        self.fast_stats_label.setText("Status: Error")
+        QMessageBox.critical(self, "Network operation failed", error)
     
     def init_ui(self):
         """Initialize UI components"""
@@ -694,16 +784,23 @@ class DorkScannerUI(QWidget):
         """)
         scan_all_btn.clicked.connect(self._scan_all_urls_vulnerabilities)
         btn_layout.addWidget(scan_all_btn)
+
+        self.stop_loaded_scan_btn = QPushButton("Stop URL Scan")
+        self.stop_loaded_scan_btn.setEnabled(False)
+        self.stop_loaded_scan_btn.clicked.connect(self._stop_loaded_url_scan)
+        btn_layout.addWidget(self.stop_loaded_scan_btn)
+        self.url_scan_status = QLabel("Ready")
+        btn_layout.addWidget(self.url_scan_status, 1)
         
         layout.addLayout(btn_layout)
         
-        # Results - Split into 2 sections
+        # Results - separate confirmed findings from results needing review
         results_splitter = QHBoxLayout()
         
         # Vulnerable URLs section
         vulnerable_layout = QVBoxLayout()
         vulnerable_header = QHBoxLayout()
-        vulnerable_header.addWidget(QLabel("🔴 VULNERABLE URLs:"))
+        vulnerable_header.addWidget(QLabel("🔴 CONFIRMED:"))
         
         copy_vulnerable_btn = QPushButton("📋 Copy Vulnerable")
         copy_vulnerable_btn.setStyleSheet("""
@@ -725,13 +822,26 @@ class DorkScannerUI(QWidget):
         
         self.vulnerable_results = QTextEdit()
         self.vulnerable_results.setReadOnly(True)
-        self.vulnerable_results.setPlaceholderText("Vulnerable URLs will appear here...")
+        self.vulnerable_results.setPlaceholderText("Confirmed findings will appear here...")
         vulnerable_layout.addWidget(self.vulnerable_results)
+
+        potential_layout = QVBoxLayout()
+        potential_header = QHBoxLayout()
+        potential_header.addWidget(QLabel("🟠 NEEDS REVIEW:"))
+        copy_potential_btn = QPushButton("Copy Review List")
+        copy_potential_btn.clicked.connect(self._copy_potential_urls)
+        potential_header.addWidget(copy_potential_btn)
+        potential_header.addStretch()
+        potential_layout.addLayout(potential_header)
+        self.potential_results = QTextEdit()
+        self.potential_results.setReadOnly(True)
+        self.potential_results.setPlaceholderText("Potential or inconclusive results will appear here...")
+        potential_layout.addWidget(self.potential_results)
         
         # Clean URLs section
         clean_layout = QVBoxLayout()
         clean_header = QHBoxLayout()
-        clean_header.addWidget(QLabel("🟢 CLEAN URLs:"))
+        clean_header.addWidget(QLabel("🟢 NO FINDING:"))
         
         copy_clean_btn = QPushButton("📋 Copy Clean")
         copy_clean_btn.setStyleSheet("""
@@ -756,8 +866,9 @@ class DorkScannerUI(QWidget):
         self.clean_results.setPlaceholderText("Clean URLs will appear here...")
         clean_layout.addWidget(self.clean_results)
         
-        # Add both sections to splitter
+        # Keep the three result groups visible together for quick comparison.
         results_splitter.addLayout(vulnerable_layout)
+        results_splitter.addLayout(potential_layout)
         results_splitter.addLayout(clean_layout)
         
         layout.addLayout(results_splitter)
@@ -810,7 +921,7 @@ class DorkScannerUI(QWidget):
         
         # Statistics
         stats_layout = QHBoxLayout()
-        self.scan_stats = QLabel("Queue: 0 | Exploitables: 0 | Injectables: 0 | Non-Injectables: 0")
+        self.scan_stats = QLabel("Queue: 0 | Confirmed: 0 | Needs review: 0 | No finding: 0")
         self.scan_stats.setStyleSheet("font-weight: bold; color: #3498db;")
         stats_layout.addWidget(self.scan_stats)
         layout.addLayout(stats_layout)
@@ -820,15 +931,15 @@ class DorkScannerUI(QWidget):
         
         # Exploitables tab
         self.exploitable_table = self._create_result_table()
-        self.result_tabs.addTab(self.exploitable_table, "Exploitables (0)")
+        self.result_tabs.addTab(self.exploitable_table, "Confirmed (0)")
         
         # Injectables tab
         self.injectable_table = self._create_result_table()
-        self.result_tabs.addTab(self.injectable_table, "Injectables (0)")
+        self.result_tabs.addTab(self.injectable_table, "Needs Review (0)")
         
         # Non-Injectables tab
         self.non_injectable_table = self._create_result_table()
-        self.result_tabs.addTab(self.non_injectable_table, "Non-Injectables (0)")
+        self.result_tabs.addTab(self.non_injectable_table, "No Finding (0)")
         
         layout.addWidget(self.result_tabs)
         
@@ -855,10 +966,10 @@ class DorkScannerUI(QWidget):
     def _create_result_table(self):
         """Create a result table for SQL injection results"""
         table = QTableWidget()
-        table.setColumnCount(8)
+        table.setColumnCount(9)
         table.setHorizontalHeaderLabels([
-            "URL", "Method", "SQL Type", "Risk Level", 
-            "Parameters", "Server", "Country", "Status"
+            "URL", "Method", "SQL Type", "Pattern Risk",
+            "Parameters", "HTTP", "Finding", "Confidence", "Evidence"
         ])
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -904,8 +1015,10 @@ class DorkScannerUI(QWidget):
         # Vulnerable URLs list
         layout.addWidget(QLabel("Collected Vulnerable URLs:"))
         self.vuln_table = QTableWidget()
-        self.vuln_table.setColumnCount(5)
-        self.vuln_table.setHorizontalHeaderLabels(["URL", "Type", "Severity", "Risk Level", "Timestamp"])
+        self.vuln_table.setColumnCount(7)
+        self.vuln_table.setHorizontalHeaderLabels([
+            "URL", "Type", "Severity", "Finding", "Confidence", "Risk Level", "Timestamp"
+        ])
         layout.addWidget(self.vuln_table)
         
         # Export options
@@ -1487,6 +1600,7 @@ class DorkScannerUI(QWidget):
         self.loaded_urls = []
         self.url_list_display.clear()
         self.vulnerable_results.clear()
+        self.potential_results.clear()
         self.clean_results.clear()
         self.scanner_results.clear()
         QMessageBox.information(self, "Cleared", "All URLs cleared")
@@ -1517,16 +1631,19 @@ class DorkScannerUI(QWidget):
         
         # Reset stored URLs for copy functionality
         self.current_vulnerable_urls = []
+        self.current_potential_urls = []
         self.current_clean_urls = []
         
         # Initialize counters
         self.vulnerable_count = 0
+        self.potential_count = 0
         self.clean_count = 0
         self.total_urls = len(self.loaded_urls)
         
         # Show scanning headers with progress
-        self.vulnerable_results.setText("🔴 VULNERABLE URLs: 0\n" + "="*50 + "\n⏳ Progress: 0%\n")
-        self.clean_results.setText("🟢 CLEAN URLs: 0\n" + "="*50 + "\n⏳ Progress: 0%\n")
+        self.vulnerable_results.setText("🔴 CONFIRMED: 0\n" + "="*50 + "\n⏳ Progress: 0%\n")
+        self.potential_results.setText("🟠 NEEDS REVIEW: 0\n" + "="*50 + "\n⏳ Progress: 0%\n")
+        self.clean_results.setText("🟢 NO FINDING: 0\n" + "="*50 + "\n⏳ Progress: 0%\n")
         
         # Start scanning in background thread
         self.url_scan_thread = URLScannerThread(self.scanner, self.loaded_urls)
@@ -1534,19 +1651,24 @@ class DorkScannerUI(QWidget):
         # Connect signals (signals are declared on the thread class)
         self.url_scan_thread.progress_update.connect(self._on_url_scan_progress)
         self.url_scan_thread.vulnerable_found.connect(self._on_vulnerable_found)
+        self.url_scan_thread.potential_found.connect(self._on_potential_found)
         self.url_scan_thread.clean_found.connect(self._on_clean_found)
         self.url_scan_thread.scan_complete.connect(self._on_url_scan_complete)
         self.url_scan_thread.error_occurred.connect(self._on_url_scan_error)
+        self.stop_loaded_scan_btn.setEnabled(True)
+        self.url_scan_status.setText(f"Scanning {len(self.loaded_urls)} URLs...")
         
         self.url_scan_thread.start()
         
         # Show initial scanning message in status area
         pass
     
-    def _on_vulnerable_found(self, url: str):
-        """Handle when a vulnerable URL is found - add immediately"""
+    def _on_vulnerable_found(self, finding: dict):
+        """Display a confirmed result and retain its evidence for export."""
+        url = finding['url']
         self.vulnerable_count += 1
-        scanned = self.vulnerable_count + self.clean_count
+        self.scanner.record_scan_result(finding)
+        scanned = self.vulnerable_count + self.potential_count + self.clean_count
         percentage = int((scanned / self.total_urls) * 100) if self.total_urls > 0 else 0
         
         # Store URL for copy functionality
@@ -1555,7 +1677,7 @@ class DorkScannerUI(QWidget):
         self.current_vulnerable_urls.append(url)
         
         # Update header with count and progress
-        header = f"🔴 VULNERABLE URLs: {self.vulnerable_count}\n"
+        header = f"🔴 CONFIRMED: {self.vulnerable_count}\n"
         header += "="*50 + f"\n⏳ Progress: {percentage}% ({scanned}/{self.total_urls})\n\n"
         
         # Get current URLs (skip header)
@@ -1564,16 +1686,40 @@ class DorkScannerUI(QWidget):
         url_lines = [line for line in lines[4:] if line.strip()]  # Skip first 4 lines (header)
         
         # Rebuild text
-        new_text = header + '\n'.join(url_lines) + f"\n{self.vulnerable_count}. {url}"
+        summary = f"{self.vulnerable_count}. [high confidence] {url}"
+        new_text = header + '\n'.join(url_lines) + f"\n{summary}"
         self.vulnerable_results.setText(new_text)
         self.vulnerable_results.verticalScrollBar().setValue(
             self.vulnerable_results.verticalScrollBar().maximum()
         )
+
+    def _on_potential_found(self, finding: dict):
+        """Display potential and inconclusive outcomes separately from confirmed ones."""
+        self.potential_count += 1
+        self.current_potential_urls.append(finding['url'])
+        status = finding.get('status', 'inconclusive').upper()
+        confidence = finding.get('confidence', 'none')
+        evidence = "; ".join(
+            str(item.get('signature') or item.get('type') or item.get('details') or item)
+            for item in finding.get('evidence', [])
+        )
+        self.scanner.record_scan_result(finding)
+        scanned = self.vulnerable_count + self.potential_count + self.clean_count
+        percentage = int((scanned / self.total_urls) * 100) if self.total_urls else 0
+        lines = [line for line in self.potential_results.toPlainText().split('\n')[4:] if line.strip()]
+        header = f"🟠 NEEDS REVIEW: {self.potential_count}\n"
+        header += "=" * 50 + f"\n⏳ Progress: {percentage}% ({scanned}/{self.total_urls})\n\n"
+        detail = f"{self.potential_count}. [{status} / {confidence}] {finding['url']}"
+        if evidence:
+            detail += f"\n   Evidence: {evidence}"
+        if finding.get('error'):
+            detail += f"\n   Note: {finding['error']}"
+        self.potential_results.setText(header + "\n".join(lines) + "\n" + detail)
     
     def _on_clean_found(self, url: str):
         """Handle when a clean URL is found - add immediately"""
         self.clean_count += 1
-        scanned = self.vulnerable_count + self.clean_count
+        scanned = self.vulnerable_count + self.potential_count + self.clean_count
         percentage = int((scanned / self.total_urls) * 100) if self.total_urls > 0 else 0
         
         # Store URL for copy functionality
@@ -1582,7 +1728,7 @@ class DorkScannerUI(QWidget):
         self.current_clean_urls.append(url)
         
         # Update header with count and progress
-        header = f"🟢 CLEAN URLs: {self.clean_count}\n"
+        header = f"🟢 NO FINDING: {self.clean_count}\n"
         header += "="*50 + f"\n⏳ Progress: {percentage}% ({scanned}/{self.total_urls})\n\n"
         
         # Get current URLs (skip header)
@@ -1598,29 +1744,53 @@ class DorkScannerUI(QWidget):
         )
     
     def _on_url_scan_progress(self, message: str):
-        """Handle URL scan progress updates - not used with real-time separation"""
-        pass
+        """Show scanner progress without touching widgets from the worker thread."""
+        self.url_scan_status.setText(message)
+
+    def _stop_loaded_url_scan(self):
+        if self.url_scan_thread and self.url_scan_thread.isRunning():
+            self.url_scan_thread.stop()
+            self.stop_loaded_scan_btn.setEnabled(False)
+            self.url_scan_status.setText("Stopping after active requests finish...")
     
     def _on_url_scan_complete(self, results: dict):
         """Handle URL scan completion"""
         vulnerable = results.get('vulnerable', [])
+        potential = results.get('potential', [])
         clean = results.get('clean', [])
-        total = len(vulnerable) + len(clean)
+        total = len(vulnerable) + len(potential) + len(clean)
         
         # Update headers with final counts
-        vulnerable_text = f"🔴 VULNERABLE URLs: {len(vulnerable)}\n"
+        vulnerable_text = f"🔴 CONFIRMED: {len(vulnerable)}\n"
         vulnerable_text += "=" * 50 + "\n\n"
         
         if vulnerable:
             for i, url in enumerate(vulnerable, 1):
                 vulnerable_text += f"{i}. {url}\n"
         else:
-            vulnerable_text += "No vulnerable URLs found! ✓\n"
+            vulnerable_text += "No confirmed findings.\n"
         
         self.vulnerable_results.setText(vulnerable_text)
         
-        # Update clean results with final counts
-        clean_text = f"🟢 CLEAN URLs: {len(clean)}\n"
+        potential_text = f"🟠 NEEDS REVIEW: {len(potential)}\n" + "=" * 50 + "\n\n"
+        if potential:
+            for i, finding in enumerate(potential, 1):
+                evidence = "; ".join(
+                    str(item.get('signature') or item.get('type') or item.get('details') or item)
+                    for item in finding.get('evidence', [])
+                )
+                potential_text += (
+                    f"{i}. [{finding.get('status', 'inconclusive')} / "
+                    f"{finding.get('confidence', 'none')}] {finding['url']}\n"
+                )
+                if evidence:
+                    potential_text += f"   Evidence: {evidence}\n"
+        else:
+            potential_text += "No results need review.\n"
+        self.potential_results.setText(potential_text)
+
+        # Update no-finding results with final counts
+        clean_text = f"🟢 NO FINDING: {len(clean)}\n"
         clean_text += "=" * 50 + "\n\n"
         
         if clean:
@@ -1633,21 +1803,28 @@ class DorkScannerUI(QWidget):
         
         # Store for copy functionality
         self.current_vulnerable_urls = vulnerable
+        self.current_potential_urls = [finding['url'] for finding in potential]
         self.current_clean_urls = clean
         
         # Show summary popup
         QMessageBox.information(
             self, "Scan Complete",
             f"Scanned {total} URLs\n\n"
-            f"Vulnerable: {len(vulnerable)}\n"
-            f"Clean: {len(clean)}"
+            f"Confirmed: {len(vulnerable)}\n"
+            f"Needs review: {len(potential)}\n"
+            f"No finding: {len(clean)}"
         )
+        self._refresh_vulnerable_urls()
+        self.stop_loaded_scan_btn.setEnabled(False)
+        self.url_scan_status.setText("Scan stopped" if self.url_scan_thread and not self.url_scan_thread.running else "Scan complete")
     
     def _on_url_scan_error(self, error_msg: str):
         """Handle URL scan error"""
         QMessageBox.critical(self, "Scan Error", error_msg)
         self.vulnerable_results.setText(f"Error: {error_msg}")
         self.clean_results.setText(f"Error: {error_msg}")
+        self.stop_loaded_scan_btn.setEnabled(False)
+        self.url_scan_status.setText("Scan failed")
     
     def _copy_vulnerable_urls(self):
         """Copy vulnerable URLs to clipboard"""
@@ -1663,6 +1840,17 @@ class DorkScannerUI(QWidget):
         QMessageBox.information(
             self, "Copied",
             f"Copied {len(self.current_vulnerable_urls)} vulnerable URLs to clipboard"
+        )
+
+    def _copy_potential_urls(self):
+        """Copy results that need review."""
+        if not self.current_potential_urls:
+            QMessageBox.warning(self, "No Data", "No results need review")
+            return
+        QApplication.clipboard().setText("\n".join(self.current_potential_urls))
+        QMessageBox.information(
+            self, "Copied",
+            f"Copied {len(self.current_potential_urls)} review URLs to clipboard"
         )
     
     def _copy_clean_urls(self):
@@ -1716,21 +1904,28 @@ class DorkScannerUI(QWidget):
         
         try:
             self._apply_proxy_settings()
-            result = self.scanner.test_sql_injection_payloads(url)
-            
-            text = f"Payload Testing Results:\n"
-            text += f"{'='*50}\n\n"
-            
-            for i, payload_result in enumerate(result['tested_payloads'], 1):
-                text += f"{i}. Payload: {payload_result['payload']}\n"
-                if 'status_code' in payload_result:
-                    text += f"   Status: {payload_result['status_code']}\n"
-                    text += f"   Potentially Vulnerable: {'Yes' if payload_result['potentially_vulnerable'] else 'No'}\n"
-                else:
-                    text += f"   Error: {payload_result.get('error', 'Unknown')}\n"
-                text += "\n"
-            
-            self.scanner_results.setText(text)
+            self.scanner_results.setText("Testing responses. This may take a few seconds...")
+
+            def show_result(result):
+                text = "Payload Testing Results\n" + "=" * 50 + "\n\n"
+                text += f"Result: {result.get('status', 'inconclusive')}\n"
+                text += f"Confidence: {result.get('confidence', 'none')}\n"
+                text += f"Evidence: {result.get('evidence', [])}\n\n"
+                for index, probe in enumerate(result.get('tested_payloads', []), 1):
+                    text += f"{index}. Parameter: {probe.get('param', 'N/A')}\n"
+                    text += f"   HTTP status: {probe.get('status_code', 'N/A')}\n"
+                    text += f"   Result: {'confirmed' if probe.get('vulnerable') else 'not confirmed'}\n"
+                    if probe.get('reason'):
+                        text += f"   Note: {probe['reason']}\n"
+                if result.get('error'):
+                    text += f"\nError: {result['error']}"
+                self.scanner_results.setText(text)
+
+            self._run_network_operation(
+                lambda: self.scanner.test_sql_injection_payloads(url),
+                show_result,
+                lambda error: self.scanner_results.setText(f"Error: {error}"),
+            )
         except Exception as e:
             QMessageBox.critical(self, "Error", str(e))
     
@@ -1743,19 +1938,28 @@ class DorkScannerUI(QWidget):
         
         try:
             self._apply_proxy_settings()
-            result = self.scanner.check_sql_errors(url)
-            
-            text = f"SQL Error Detection:\n"
-            text += f"{'='*50}\n\n"
-            text += f"Response Code: {result.get('response_code', 'N/A')}\n"
-            text += f"SQL Errors Found: {'Yes' if result['has_sql_errors'] else 'No'}\n\n"
-            
-            if result['has_sql_errors']:
-                text += "Error Patterns Detected:\n"
-                for pattern in result.get('error_patterns', []):
-                    text += f"  • {pattern}\n"
-            
-            self.scanner_results.setText(text)
+            self.scanner_results.setText("Checking for database error signatures...")
+
+            def show_result(result):
+                text = "Response Error Check\n" + "=" * 50 + "\n\n"
+                text += f"Result: {result.get('status', 'inconclusive')}\n"
+                text += f"Confidence: {result.get('confidence', 'none')}\n"
+                text += "A signature is an indication; it does not confirm exploitability.\n"
+                text += f"Response Code: {result.get('response_code', 'N/A')}\n"
+                patterns = result.get('error_patterns', [])
+                if patterns:
+                    text += "Signatures detected:\n" + "\n".join(f"  • {p}" for p in patterns)
+                elif result.get('error'):
+                    text += f"\nRequest error: {result['error']}"
+                else:
+                    text += "\nNo specific SQL error signature detected."
+                self.scanner_results.setText(text)
+
+            self._run_network_operation(
+                lambda: self.scanner.check_sql_errors(url),
+                show_result,
+                lambda error: self.scanner_results.setText(f"Error: {error}"),
+            )
         except Exception as e:
             QMessageBox.critical(self, "Error", str(e))
     
@@ -1808,21 +2012,39 @@ class DorkScannerUI(QWidget):
         """Handle individual URL scan result"""
         url = result['url']
         pattern_result = result['pattern_result']
+        payload_result = result.get('payload_result', {})
         error_result = result['error_result']
-        
         risk_level = pattern_result['risk_level']
         has_sql_errors = error_result.get('has_sql_errors', False)
-        
+
+        finding_status = payload_result.get('status', 'not_detected')
+        confidence = payload_result.get('confidence', 'none')
+        evidence = list(payload_result.get('evidence', []))
+        if has_sql_errors and not evidence:
+            evidence.extend(error_result.get('evidence', []))
+        if not evidence and pattern_result.get('issues'):
+            evidence.append({'type': 'url_pattern', 'details': pattern_result['issues']})
+
+        if finding_status in {'confirmed', 'potential'}:
+            self.scanner.record_scan_result(payload_result)
+        elif finding_status not in {'inconclusive', 'not_testable'} and (
+                has_sql_errors or risk_level in {'Medium', 'High'}):
+            finding_status = 'indication'
+            confidence = 'low'
+        elif finding_status not in {'inconclusive', 'not_testable'}:
+            finding_status = 'not_detected'
+            confidence = 'none'
+
         # Extract info from URL
         from urllib.parse import urlparse
         parsed = urlparse(url)
         params = parsed.query.split('&') if parsed.query else []
         
         # Determine category
-        if risk_level == "High" and has_sql_errors:
+        if finding_status == 'confirmed':
             category = "exploitable"
             self.exploitable_count += 1
-        elif risk_level in ["Medium", "High"]:
+        elif finding_status in {'potential', 'indication', 'inconclusive'}:
             category = "injectable"
             self.injectable_count += 1
         else:
@@ -1833,12 +2055,13 @@ class DorkScannerUI(QWidget):
         self._add_result_to_table(category, {
             'url': url,
             'method': 'GET',
-            'sql_type': 'MySQL' if has_sql_errors else 'Unknown',
+            'sql_type': 'Database error signature' if has_sql_errors else 'Unknown',
             'risk_level': risk_level,
             'parameters': str(len(params)),
             'server': error_result.get('response_code', 'Unknown'),
-            'country': 'Unknown',
-            'status': 'Tested'
+            'status': finding_status,
+            'confidence': confidence,
+            'evidence': evidence,
         })
         
         # Update statistics
@@ -1856,10 +2079,11 @@ class DorkScannerUI(QWidget):
         QMessageBox.information(
             self, "Scan Complete",
             f"Scanning finished!\n\n"
-            f"Exploitables: {self.exploitable_count}\n"
-            f"Injectables: {self.injectable_count}\n"
-            f"Non-Injectables: {self.non_injectable_count}"
+            f"Confirmed: {self.exploitable_count}\n"
+            f"Needs review: {self.injectable_count}\n"
+            f"No finding: {self.non_injectable_count}"
         )
+        self._refresh_vulnerable_urls()
     
     def _on_sqli_scan_error(self, error_msg):
         """Handle SQL injection scan error"""
@@ -1871,10 +2095,8 @@ class DorkScannerUI(QWidget):
         """Stop SQL injection scanner"""
         if self.sqli_scan_thread:
             self.sqli_scan_thread.stop()
-            self.sqli_scan_thread.wait()
-        
-        self.start_scan_btn.setEnabled(True)
-        self.stop_scan_btn.setEnabled(False)
+            self.stop_scan_btn.setEnabled(False)
+            self.scan_stats.setText("Stopping after the current request finishes...")
     
     def _add_result_to_table(self, category, data):
         """Add result to appropriate category table"""
@@ -1888,27 +2110,32 @@ class DorkScannerUI(QWidget):
         row = table.rowCount()
         table.insertRow(row)
         
-        table.setItem(row, 0, QTableWidgetItem(data['url'][:60]))
+        evidence_text = "; ".join(
+            str(item.get('signature') or item.get('type') or item.get('details') or item)
+            for item in data.get('evidence', [])
+        )
+        table.setItem(row, 0, QTableWidgetItem(data['url']))
         table.setItem(row, 1, QTableWidgetItem(data['method']))
         table.setItem(row, 2, QTableWidgetItem(data['sql_type']))
         table.setItem(row, 3, QTableWidgetItem(data['risk_level']))
         table.setItem(row, 4, QTableWidgetItem(data['parameters']))
         table.setItem(row, 5, QTableWidgetItem(str(data['server'])))
-        table.setItem(row, 6, QTableWidgetItem(data['country']))
-        table.setItem(row, 7, QTableWidgetItem(data['status']))
+        table.setItem(row, 6, QTableWidgetItem(data['status']))
+        table.setItem(row, 7, QTableWidgetItem(data.get('confidence', 'none')))
+        table.setItem(row, 8, QTableWidgetItem(evidence_text[:500]))
     
     def _update_scan_statistics(self):
         """Update scan statistics display"""
         total = self.exploitable_count + self.injectable_count + self.non_injectable_count
         self.scan_stats.setText(
-            f"Queue: {total} | Exploitables: {self.exploitable_count} | "
-            f"Injectables: {self.injectable_count} | Non-Injectables: {self.non_injectable_count}"
+            f"Queue: {total} | Confirmed: {self.exploitable_count} | "
+            f"Needs review: {self.injectable_count} | No finding: {self.non_injectable_count}"
         )
         
         # Update tab titles
-        self.result_tabs.setTabText(0, f"Exploitables ({self.exploitable_count})")
-        self.result_tabs.setTabText(1, f"Injectables ({self.injectable_count})")
-        self.result_tabs.setTabText(2, f"Non-Injectables ({self.non_injectable_count})")
+        self.result_tabs.setTabText(0, f"Confirmed ({self.exploitable_count})")
+        self.result_tabs.setTabText(1, f"Needs Review ({self.injectable_count})")
+        self.result_tabs.setTabText(2, f"No Finding ({self.non_injectable_count})")
     
     def _clear_sqli_results(self):
         """Clear all SQL injection scan results"""
@@ -2012,7 +2239,7 @@ class DorkScannerUI(QWidget):
             QMessageBox.warning(self, "No Data", f"No {category} URLs to export")
             return
         
-        file_path, _ = QFileDialog.getSaveFileName(
+        file_path, selected_filter = QFileDialog.getSaveFileName(
             self, f"Export {title}",
             f"{category}_urls.txt",
             "Text Files (*.txt);;CSV Files (*.csv);;All Files (*.*)"
@@ -2022,19 +2249,27 @@ class DorkScannerUI(QWidget):
             return
         
         try:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(f"{title}\n")
-                f.write("=" * 60 + "\n\n")
-                
-                for row in range(table.rowCount()):
-                    url = table.item(row, 0).text()
-                    method = table.item(row, 1).text()
-                    sql_type = table.item(row, 2).text()
-                    risk = table.item(row, 3).text()
-                    
-                    f.write(f"URL: {url}\n")
-                    f.write(f"Method: {method}, SQL Type: {sql_type}, Risk: {risk}\n")
-                    f.write("-" * 60 + "\n")
+            headers = [table.horizontalHeaderItem(column).text()
+                       for column in range(table.columnCount())]
+            rows = [[table.item(row, column).text() if table.item(row, column) else ""
+                     for column in range(table.columnCount())]
+                    for row in range(table.rowCount())]
+            if selected_filter.startswith("CSV") or file_path.lower().endswith(".csv"):
+                if not file_path.lower().endswith(".csv"):
+                    file_path += ".csv"
+                with open(file_path, 'w', newline='', encoding='utf-8') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(headers)
+                    writer.writerows(rows)
+            else:
+                if not file_path.lower().endswith(".txt"):
+                    file_path += ".txt"
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    f.write(f"{title}\n")
+                    f.write("=" * 60 + "\n\n")
+                    for values in rows:
+                        f.write("\n".join(f"{name}: {value}" for name, value in zip(headers, values)))
+                        f.write("\n" + "-" * 60 + "\n")
             
             QMessageBox.information(self, "Success", f"Exported to {file_path}")
         except Exception as e:
@@ -2071,11 +2306,13 @@ class DorkScannerUI(QWidget):
         self.vuln_table.setRowCount(len(urls))
         
         for row, record in enumerate(urls):
-            self.vuln_table.setItem(row, 0, QTableWidgetItem(record['url'][:50]))
+            self.vuln_table.setItem(row, 0, QTableWidgetItem(record['url']))
             self.vuln_table.setItem(row, 1, QTableWidgetItem(record['type']))
             self.vuln_table.setItem(row, 2, QTableWidgetItem(record['severity']))
-            self.vuln_table.setItem(row, 3, QTableWidgetItem(record['analysis']['risk_level']))
-            self.vuln_table.setItem(row, 4, QTableWidgetItem(record['timestamp']))
+            self.vuln_table.setItem(row, 3, QTableWidgetItem(record.get('status', 'user_reported')))
+            self.vuln_table.setItem(row, 4, QTableWidgetItem(record.get('confidence', 'unknown')))
+            self.vuln_table.setItem(row, 5, QTableWidgetItem(record['analysis']['risk_level']))
+            self.vuln_table.setItem(row, 6, QTableWidgetItem(record['timestamp']))
     
     def _export_urls(self, format_type: str):
         """Export vulnerable URLs"""
@@ -2109,7 +2346,7 @@ class DorkScannerUI(QWidget):
     
     def _create_database_dumper_tab(self):
         """Create database dumper tab"""
-        from tools import SQLDumper
+        from src.tools import SQLDumper
         
         widget = QWidget()
         layout = QVBoxLayout()
@@ -2196,13 +2433,10 @@ class DorkScannerUI(QWidget):
             QMessageBox.warning(self, "Error", "Please enter a target URL")
             return
         
-        self.dump_status_label.setText("Fetching database info...")
-        QApplication.processEvents()
-        
-        try:
-            # Get database info
-            info = self.dumper.get_database_info(url)
-            
+        self.dump_status_label.setText("Fetching database info and schema...")
+
+        def show_result(result):
+            info, schema = result
             info_text = "DATABASE INFORMATION\n"
             info_text += "=" * 60 + "\n\n"
             
@@ -2214,9 +2448,6 @@ class DorkScannerUI(QWidget):
                 info_text += "Target may not be vulnerable to SQL injection.\n"
             
             self.db_info_text.setText(info_text)
-            
-            # Get schema
-            schema = self.dumper.extract_database_schema(url)
             
             schema_text = "DATABASE SCHEMA\n"
             schema_text += "=" * 60 + "\n\n"
@@ -2230,10 +2461,17 @@ class DorkScannerUI(QWidget):
             
             self.db_schema_text.setText(schema_text)
             self.dump_status_label.setText("Database info retrieved successfully")
-            
-        except Exception as e:
-            self.dump_status_label.setText(f"Error: {str(e)}")
-            QMessageBox.critical(self, "Error", f"Failed to retrieve database info:\n{str(e)}")
+
+        def fetch():
+            info = self.dumper.get_database_info(url)
+            schema = self.dumper.extract_database_schema(url)
+            return info, schema
+
+        self._run_network_operation(
+            fetch,
+            show_result,
+            lambda error: self.dump_status_label.setText(f"Error: {error}"),
+        )
     
     def _start_database_dump(self):
         """Start database dumping process"""
@@ -2252,12 +2490,8 @@ class DorkScannerUI(QWidget):
         
         self.dump_status_label.setText(f"Dumping database for keywords: {', '.join(keywords)}...")
         self.dump_results_table.setRowCount(0)
-        QApplication.processEvents()
-        
-        try:
-            # Start dumping
-            self.dump_results = self.dumper.dump_database_by_keyword(url, keywords, limit=50)
-            
+        def show_result(dump_results):
+            self.dump_results = dump_results
             if not self.dump_results:
                 self.dump_status_label.setText("No matching columns found or dump failed")
                 return
@@ -2280,10 +2514,12 @@ class DorkScannerUI(QWidget):
             
             self.dump_results_table.resizeColumnsToContents()
             self.dump_status_label.setText(f"Successfully dumped {len(self.dump_results)} columns")
-            
-        except Exception as e:
-            self.dump_status_label.setText(f"Error: {str(e)}")
-            QMessageBox.critical(self, "Error", f"Dump failed:\n{str(e)}")
+
+        self._run_network_operation(
+            lambda: self.dumper.dump_database_by_keyword(url, keywords, limit=50),
+            show_result,
+            lambda error: self.dump_status_label.setText(f"Error: {error}"),
+        )
     
     def _export_dump_results(self):
         """Export dumped data to file"""
@@ -2456,6 +2692,10 @@ class DorkScannerUI(QWidget):
         self.fast_stats_label = QLabel("Status: Ready | Workers: 10 | Timeout: 5s")
         self.fast_stats_label.setStyleSheet("background-color: #37474F; color: white; padding: 5px;")
         layout.addWidget(self.fast_stats_label)
+        self.fast_cancel_button = QPushButton("Cancel active scan")
+        self.fast_cancel_button.setEnabled(False)
+        self.fast_cancel_button.clicked.connect(self._cancel_network_operation)
+        layout.addWidget(self.fast_cancel_button)
         
         # Action buttons
         action_buttons = QHBoxLayout()
@@ -2507,11 +2747,7 @@ class DorkScannerUI(QWidget):
         
         self._log_fast(f"Starting parallel dork scan: {len(dorks)} dorks with {self.fast_workers_spin.value()} workers")
         self.fast_stats_label.setText(f"Status: Scanning {len(dorks)} dorks...")
-        QApplication.processEvents()
-        
-        try:
-            results = self.fast_scanner.scan_dorks_parallel(dorks, max_results_per_dork=10)
-            
+        def show_results(results):
             # Display results
             total_urls = sum(len(urls) for urls in results.values())
             self._log_fast(f"\n{'='*60}")
@@ -2531,11 +2767,12 @@ class DorkScannerUI(QWidget):
             
             self.fast_stats_label.setText(f"Status: Complete | URLs: {total_urls} | Workers: {self.fast_workers_spin.value()}")
             QMessageBox.information(self, "Success", f"Scan complete!\nFound {total_urls} URLs from {len(dorks)} dorks")
-            
-        except Exception as e:
-            self._log_fast(f"ERROR: {str(e)}")
-            QMessageBox.critical(self, "Error", f"Scan failed:\n{str(e)}")
-            self.fast_stats_label.setText("Status: Error")
+
+        self._run_network_operation(
+            lambda: self.fast_scanner.scan_dorks_parallel(dorks, max_results_per_dork=10),
+            show_results,
+            self._on_fast_network_error,
+        )
     
     def _start_fast_sqli_scan(self):
         """Start parallel SQLi scanning"""
@@ -2552,43 +2789,52 @@ class DorkScannerUI(QWidget):
         
         self._log_fast(f"Starting parallel SQLi scan: {len(urls)} URLs with {self.fast_workers_spin.value()} workers")
         self.fast_stats_label.setText(f"Status: Scanning {len(urls)} URLs for SQLi...")
-        QApplication.processEvents()
-        
-        try:
-            results = self.fast_scanner.scan_urls_for_sqli_parallel(urls)
-            
+        def show_results(results):
             # Count vulnerabilities
-            vulnerable = [url for url, data in results.items() if data.get('vulnerable')]
+            confirmed = [url for url, data in results.items() if data.get('status') == 'confirmed']
+            potential = [url for url, data in results.items()
+                         if data.get('status') in {'potential', 'indication', 'inconclusive'}]
+            cancelled = [url for url, data in results.items() if data.get('status') == 'cancelled']
             
             self._log_fast(f"\n{'='*60}")
             self._log_fast(f"SQLI SCAN COMPLETE")
             self._log_fast(f"{'='*60}")
             self._log_fast(f"Total URLs scanned: {len(urls)}")
-            self._log_fast(f"Vulnerable URLs: {len(vulnerable)}")
-            self._log_fast(f"Clean URLs: {len(urls) - len(vulnerable)}")
+            self._log_fast(f"Confirmed: {len(confirmed)}")
+            self._log_fast(f"Needs review: {len(potential)}")
+            self._log_fast(f"No finding: {len(urls) - len(confirmed) - len(potential) - len(cancelled)}")
+            self._log_fast(f"Cancelled: {len(cancelled)}")
             self._log_fast(f"")
             
-            if vulnerable:
-                self._log_fast("\n🔴 VULNERABLE URLS:")
-                for url in vulnerable:
+            if confirmed or potential:
+                self._log_fast("\nFINDINGS:")
+                for url in confirmed + potential:
                     data = results[url]
                     self._log_fast(f"  • {url}")
+                    self._log_fast(f"    Finding: {data.get('status', 'inconclusive')} | Confidence: {data.get('confidence', 'none')}")
                     self._log_fast(f"    Method: {data.get('method', 'Unknown')}")
                     self._log_fast(f"    Risk: {data.get('risk_level', 'Unknown')}")
                     self._log_fast(f"    Details: {', '.join(data.get('details', []))}")
+                    self._log_fast(f"    Evidence: {data.get('evidence', [])}")
             
-            self.fast_stats_label.setText(f"Status: Complete | Vulnerable: {len(vulnerable)}/{len(urls)}")
+            self.fast_stats_label.setText(f"Status: Complete | Confirmed: {len(confirmed)} | Review: {len(potential)}")
             
             msg = f"SQLi Scan Complete!\n\n"
             msg += f"Total URLs: {len(urls)}\n"
-            msg += f"Vulnerable: {len(vulnerable)}\n"
-            msg += f"Clean: {len(urls) - len(vulnerable)}"
+            msg += f"Confirmed: {len(confirmed)}\n"
+            msg += f"Needs review: {len(potential)}\n"
+            msg += f"No finding: {len(urls) - len(confirmed) - len(potential) - len(cancelled)}\n"
+            msg += f"Cancelled: {len(cancelled)}"
             QMessageBox.information(self, "Success", msg)
-            
-        except Exception as e:
-            self._log_fast(f"ERROR: {str(e)}")
-            QMessageBox.critical(self, "Error", f"Scan failed:\n{str(e)}")
-            self.fast_stats_label.setText("Status: Error")
+
+        self._run_network_operation(
+            lambda cancel_event, progress: self.fast_scanner.scan_urls_for_sqli_parallel(
+                urls, cancel_event=cancel_event, progress_callback=progress
+            ),
+            show_results,
+            self._on_fast_network_error,
+            cancellable=True,
+        )
     
     def _start_batch_sqli_scan(self):
         """Start batch SQLi scanning for memory efficiency"""
@@ -2606,24 +2852,30 @@ class DorkScannerUI(QWidget):
         
         self._log_fast(f"Starting batch SQLi scan: {len(urls)} URLs in batches of {batch_size}")
         self.fast_stats_label.setText(f"Status: Batch scanning...")
-        QApplication.processEvents()
-        
-        try:
-            results = self.fast_scanner.process_urls_in_batches(urls, batch_size, operation='sqli')
-            
-            vulnerable = [url for url, data in results.items() if data.get('vulnerable')]
-            
+        def show_results(results):
+            confirmed = [url for url, data in results.items() if data.get('status') == 'confirmed']
+            review = [url for url, data in results.items()
+                      if data.get('status') in {'potential', 'indication', 'inconclusive'}]
+            cancelled = [url for url, data in results.items() if data.get('status') == 'cancelled']
             self._log_fast(f"\n{'='*60}")
             self._log_fast(f"BATCH SQLI SCAN COMPLETE")
             self._log_fast(f"{'='*60}")
-            self._log_fast(f"Vulnerable: {len(vulnerable)}/{len(urls)}")
+            self._log_fast(f"Confirmed: {len(confirmed)}/{len(urls)}")
+            self._log_fast(f"Needs review: {len(review)}/{len(urls)}")
+            self._log_fast(f"Cancelled: {len(cancelled)}/{len(urls)}")
             
-            self.fast_stats_label.setText(f"Status: Complete | Vulnerable: {len(vulnerable)}/{len(urls)}")
-            QMessageBox.information(self, "Success", f"Batch scan complete!\n{len(vulnerable)} vulnerable URLs found")
-            
-        except Exception as e:
-            self._log_fast(f"ERROR: {str(e)}")
-            QMessageBox.critical(self, "Error", f"Batch scan failed:\n{str(e)}")
+            self.fast_stats_label.setText(f"Status: Complete | Confirmed: {len(confirmed)} | Review: {len(review)} | Cancelled: {len(cancelled)}")
+            QMessageBox.information(self, "Scan complete", f"Confirmed: {len(confirmed)}\nNeeds review: {len(review)}\nCancelled: {len(cancelled)}")
+
+        self._run_network_operation(
+            lambda cancel_event, progress: self.fast_scanner.process_urls_in_batches(
+                urls, batch_size, operation='sqli', cancel_event=cancel_event,
+                progress_callback=progress,
+            ),
+            show_results,
+            self._on_fast_network_error,
+            cancellable=True,
+        )
     
     def _check_urls_alive(self):
         """Check if URLs are alive"""
@@ -2636,11 +2888,7 @@ class DorkScannerUI(QWidget):
         
         self._log_fast(f"Checking {len(urls)} URLs alive status...")
         self.fast_stats_label.setText(f"Status: Checking {len(urls)} URLs...")
-        QApplication.processEvents()
-        
-        try:
-            results = self.fast_scanner.check_urls_alive_parallel(urls)
-            
+        def show_results(results):
             alive = sum(1 for v in results.values() if v)
             dead = len(urls) - alive
             
@@ -2657,10 +2905,12 @@ class DorkScannerUI(QWidget):
             
             self.fast_stats_label.setText(f"Status: Complete | Alive: {alive}/{len(urls)}")
             QMessageBox.information(self, "Success", f"Check complete!\n{alive} URLs are alive")
-            
-        except Exception as e:
-            self._log_fast(f"ERROR: {str(e)}")
-            QMessageBox.critical(self, "Error", f"Check failed:\n{str(e)}")
+
+        self._run_network_operation(
+            lambda: self.fast_scanner.check_urls_alive_parallel(urls),
+            show_results,
+            self._on_fast_network_error,
+        )
     
     def _gather_urls_info(self):
         """Gather info from URLs"""
@@ -2673,11 +2923,7 @@ class DorkScannerUI(QWidget):
         
         self._log_fast(f"Gathering info from {len(urls)} URLs...")
         self.fast_stats_label.setText(f"Status: Gathering info...")
-        QApplication.processEvents()
-        
-        try:
-            results = self.fast_scanner.gather_url_info_parallel(urls)
-            
+        def show_results(results):
             self._log_fast(f"\n{'='*60}")
             self._log_fast(f"URL INFO GATHERING COMPLETE")
             self._log_fast(f"{'='*60}")
@@ -2691,10 +2937,12 @@ class DorkScannerUI(QWidget):
             
             self.fast_stats_label.setText(f"Status: Complete | URLs: {len(urls)}")
             QMessageBox.information(self, "Success", f"Info gathered from {len(urls)} URLs")
-            
-        except Exception as e:
-            self._log_fast(f"ERROR: {str(e)}")
-            QMessageBox.critical(self, "Error", f"Gathering failed:\n{str(e)}")
+
+        self._run_network_operation(
+            lambda: self.fast_scanner.gather_url_info_parallel(urls),
+            show_results,
+            self._on_fast_network_error,
+        )
     
     def _load_dorks_to_fast_scanner(self):
         """Load dorks from Dork List tab"""

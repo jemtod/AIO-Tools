@@ -8,9 +8,10 @@ import time
 import requests
 from typing import List, Dict, Tuple, Optional, Set
 from datetime import datetime
-from urllib.parse import urljoin, urlparse, parse_qs
+from urllib.parse import urljoin, urlparse, parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
+from difflib import SequenceMatcher
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
+from threading import Lock, Event
 import queue
 from .progress_logger import ProgressLogger, LogLevel
 
@@ -223,7 +224,8 @@ class FastScanner:
     
     # ==================== Fast SQL Injection Scanning ====================
     
-    def scan_urls_for_sqli_parallel(self, urls: List[str]) -> Dict[str, Dict]:
+    def scan_urls_for_sqli_parallel(self, urls: List[str], cancel_event: Optional[Event] = None,
+                                    progress_callback=None) -> Dict[str, Dict]:
         """
         Scan multiple URLs for SQL injection in parallel
         
@@ -246,14 +248,17 @@ class FastScanner:
         total = len(urls)
         
         # Use timeout to prevent hanging
-        effective_timeout = max(2, self.timeout)
         
         with ThreadPoolExecutor(max_workers=optimal_workers, thread_name_prefix="sqli_scan_") as executor:
             # Submit all URL scans
             future_to_url = {}
             for url in urls:
+                if cancel_event is not None and cancel_event.is_set():
+                    results[url] = self._cancelled_result(url)
+                    completed += 1
+                    continue
                 try:
-                    future = executor.submit(self._scan_url_for_sqli_worker, url)
+                    future = executor.submit(self._scan_url_for_sqli_worker, url, cancel_event)
                     future_to_url[future] = url
                 except Exception as e:
                     self.logger.debug(f"Failed to submit scan for {url}: {str(e)}")
@@ -261,21 +266,35 @@ class FastScanner:
                     completed += 1
             
             # Process completed tasks with timeout
-            for future in as_completed(future_to_url, timeout=effective_timeout + 10):
+            # Each network request has its own timeout. A second executor-wide
+            # timeout here could raise TimeoutError and discard completed work.
+            for future in as_completed(future_to_url):
                 url = future_to_url[future]
+                if cancel_event is not None and cancel_event.is_set():
+                    for pending in future_to_url:
+                        if pending is not future:
+                            pending.cancel()
                 try:
-                    result = future.result(timeout=effective_timeout)
+                    if future.cancelled():
+                        results[url] = self._cancelled_result(url)
+                        completed += 1
+                        if progress_callback:
+                            progress_callback(completed, total, f"Stopped before scanning {url[:60]}")
+                        continue
+                    result = future.result()
                     results[url] = result
                     completed += 1
                     
-                    status = "✓ VULNERABLE" if result.get('vulnerable') else "✗ Clean"
+                    status = result.get('status', 'inconclusive').upper().replace('_', ' ')
                     self.logger.update_progress(
                         completed,
                         f"[{completed}/{total}] {status}: {url[:60]}"
                     )
+                    if progress_callback:
+                        progress_callback(completed, total, f"[{completed}/{total}] {status}: {url[:60]}")
                     
                     # Store vulnerable URLs
-                    if result.get('vulnerable'):
+                    if result.get('vulnerable') or result.get('potentially_vulnerable'):
                         with self._lock:
                             self.vulnerable_urls.append(result)
                     
@@ -283,6 +302,13 @@ class FastScanner:
                     self.logger.debug(f"Error scanning {url}: {str(e)}")
                     results[url] = {'vulnerable': False, 'error': str(e)}
                     completed += 1
+
+            for url in urls:
+                if url not in results:
+                    results[url] = self._cancelled_result(url)
+                    completed += 1
+                    if progress_callback:
+                        progress_callback(completed, total, f"Stopped before scanning {url[:60]}")
         
         elapsed = time.time() - start_time
         vulnerable_count = sum(1 for r in results.values() if r.get('vulnerable'))
@@ -294,41 +320,79 @@ class FastScanner:
         
         return results
     
-    def _scan_url_for_sqli_worker(self, url: str) -> Dict:
+    @staticmethod
+    def _cancelled_result(url: str) -> Dict:
+        return {
+            'url': url, 'vulnerable': False, 'potentially_vulnerable': False,
+            'status': 'cancelled', 'confidence': 'none', 'method': 'Unknown',
+            'sql_type': 'None', 'risk_level': 'Low', 'details': ['Scan cancelled'],
+            'evidence': [],
+        }
+
+    def _scan_url_for_sqli_worker(self, url: str, cancel_event: Optional[Event] = None) -> Dict:
         """Worker function to scan single URL for SQL injection"""
         result = {
             'url': url,
             'vulnerable': False,
+            'potentially_vulnerable': False,
+            'status': 'not_detected',
+            'confidence': 'none',
             'method': 'Unknown',
             'sql_type': 'None',
             'risk_level': 'Low',
-            'details': []
+            'details': [],
+            'evidence': [],
         }
         
         session = self._get_session()
         worker_timeout = max(2, self.timeout)
         
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                return self._cancelled_result(url)
             # Pattern detection (fast, non-blocking)
             if self._has_sql_patterns(url):
                 result['details'].append('SQL patterns detected in URL')
+                result['evidence'].append({
+                    'type': 'url_pattern',
+                    'description': 'URL contains a parameter often used for record lookup',
+                    'confidence': 'low',
+                })
                 result['risk_level'] = 'Medium'
             
-            # Test SQL error messages with reduced timeout
-            if self._test_sql_errors_fast(url, session, worker_timeout):
+            # A database-specific error introduced by a test is strong evidence.
+            sql_errors = self._sql_error_evidence(url, session, worker_timeout)
+            if cancel_event is not None and cancel_event.is_set():
+                return self._cancelled_result(url)
+            if sql_errors:
                 result['vulnerable'] = True
+                result['status'] = 'confirmed'
+                result['confidence'] = 'high'
                 result['method'] = 'Error-based'
-                result['sql_type'] = 'MySQL/MSSQL'
+                result['sql_type'] = 'Database error signature'
                 result['risk_level'] = 'High'
-                result['details'].append('SQL error messages detected')
-            
-            # Test basic payloads with reduced timeout
-            elif self._test_sql_payloads_fast(url, session, worker_timeout):
-                result['vulnerable'] = True
-                result['method'] = 'Boolean-based'
-                result['sql_type'] = 'Generic'
-                result['risk_level'] = 'High'
-                result['details'].append('SQL injection confirmed via payloads')
+                result['details'].append('SQL-specific error signature appeared after a parameter test')
+                result['evidence'].extend(sql_errors)
+            else:
+                comparison = self._test_sql_payloads_fast(url, session, worker_timeout)
+                if comparison['potentially_vulnerable']:
+                    result['potentially_vulnerable'] = True
+                    result['status'] = 'potential'
+                    result['confidence'] = 'medium'
+                    result['method'] = 'True/false response comparison'
+                    result['risk_level'] = 'Medium'
+                    result['details'].append('True and false probes returned materially different responses')
+                    result['evidence'].extend(comparison['evidence'])
+                elif comparison.get('inconclusive'):
+                    result['status'] = 'inconclusive'
+                    result['confidence'] = 'none'
+                    result['details'].append('Network errors prevented a reliable comparison')
+                elif comparison.get('not_testable'):
+                    result['status'] = 'not_testable'
+                    result['confidence'] = 'none'
+                elif self._has_sql_patterns(url):
+                    result['status'] = 'indication'
+                    result['confidence'] = 'low'
         
         except Exception as e:
             result['details'].append(f'Error: {str(e)}')
@@ -351,67 +415,103 @@ class FastScanner:
         return any(re.search(pattern, url, re.IGNORECASE) for pattern in patterns)
     
     def _test_sql_errors_fast(self, url: str, session: requests.Session, timeout: int = 3) -> bool:
-        """Fast SQL error detection with single quotes"""
+        """Compatibility wrapper returning whether a SQL error was introduced."""
+        return bool(self._sql_error_evidence(url, session, timeout))
+
+    @staticmethod
+    def _query_value_url(url: str, suffix: str) -> Optional[str]:
+        """Return a URL with the first existing query value extended safely."""
+        parts = urlsplit(url)
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        if not query:
+            return None
+        name, value = query[0]
+        query[0] = (name, value + suffix)
+        return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                           urlencode(query, doseq=True), parts.fragment))
+
+    @staticmethod
+    def _find_sql_error_signatures(text: str) -> List[str]:
+        signatures = (
+            'you have an error in your sql syntax',
+            'mysql_fetch', 'mysql_num_rows', 'mysqli_sql_exception',
+            'unclosed quotation mark after the character string',
+            'syntax error at or near', 'pg_query()', 'sqlite3.operationalerror',
+            r'ora-\d{5}', r'sqlstate\[',
+        )
+        lowered = text.lower()
+        return [signature for signature in signatures
+                if re.search(signature, lowered, re.IGNORECASE)]
+
+    def _sql_error_evidence(self, url: str, session: requests.Session,
+                            timeout: int = 3) -> List[Dict]:
+        """Detect SQL-specific errors that are absent from the baseline page."""
         try:
-            # Inject single quote
-            test_url = url + "'" if '?' in url else url + "?id=1'"
-            
-            response = session.get(test_url, timeout=timeout, allow_redirects=False)
-            content = response.text.lower()
-            
-            # SQL error signatures
-            sql_errors = [
-                'sql syntax', 'mysql', 'mysqli', 'syntax error',
-                'unclosed quotation', 'quoted string', 'warning: mysql',
-                'error in your sql', 'mysql_fetch', 'pg_query',
-                'postgresql', 'sqlite', 'microsoft sql', 'odbc',
-                'jdbc', 'oracle', 'ora-', 'db2 sql', 'sybase'
-            ]
-            
-            return any(error in content for error in sql_errors)
-        
-        except Exception:
-            return False
-    
-    def _test_sql_payloads_fast(self, url: str, session: requests.Session, timeout: int = 3) -> bool:
-        """Fast SQL injection payload testing with timeout protection"""
-        try:
-            # Get baseline response with timeout
+            test_url = self._query_value_url(url, "'")
+            if test_url is None:
+                return []
             baseline = session.get(url, timeout=timeout, allow_redirects=False)
-            baseline_length = len(baseline.text)
-            
-            # Test boolean-based SQLi (reduced payloads for speed)
-            payloads = [
-                "' OR '1'='1",
-                "' OR 1=1--",
-            ]
-            
-            for payload in payloads:
-                if '?' in url:
-                    test_url = url + payload
-                else:
-                    test_url = url + "?id=" + payload
-                
-                try:
-                    response = session.get(test_url, timeout=timeout, allow_redirects=False)
-                    
-                    # Check for significant response difference
-                    length_diff = abs(len(response.text) - baseline_length)
-                    if length_diff > 100:  # Significant difference
-                        return True
-                
-                except Exception:
-                    continue
-            
-            return False
-        
+            response = session.get(test_url, timeout=timeout, allow_redirects=False)
+            baseline_errors = set(self._find_sql_error_signatures(baseline.text))
+            introduced = [signature for signature in self._find_sql_error_signatures(response.text)
+                          if signature not in baseline_errors]
+            return ([{'type': 'sql_error_signature', 'signature': signature,
+                      'baseline_status': baseline.status_code,
+                      'test_status': response.status_code}
+                     for signature in introduced])
         except Exception:
-            return False
+            return []
+    
+    def _test_sql_payloads_fast(self, url: str, session: requests.Session,
+                                timeout: int = 3) -> Dict:
+        """Compare paired true/false probes; differences are indications only."""
+        result = {'potentially_vulnerable': False, 'evidence': [],
+                  'inconclusive': False, 'not_testable': False}
+        try:
+            if not parse_qsl(urlsplit(url).query, keep_blank_values=True):
+                result['not_testable'] = True
+                return result
+            baseline = session.get(url, timeout=timeout, allow_redirects=False)
+
+            probe_pairs = (("' OR '1'='1", "' OR '1'='2"),
+                           ("' OR 1=1 -- -", "' OR 1=2 -- -"))
+            for true_probe, false_probe in probe_pairs:
+                true_url = self._query_value_url(url, true_probe)
+                false_url = self._query_value_url(url, false_probe)
+                if not true_url or not false_url:
+                    continue
+                true_response = session.get(true_url, timeout=timeout, allow_redirects=False)
+                false_response = session.get(false_url, timeout=timeout, allow_redirects=False)
+                true_text = true_response.text[:20000]
+                false_text = false_response.text[:20000]
+                length_delta = abs(len(true_text) - len(false_text))
+                threshold = max(100, int(max(len(true_text), len(false_text)) * 0.1))
+                similarity = SequenceMatcher(None, true_text, false_text, autojunk=False).ratio()
+                materially_different = (
+                    (length_delta > threshold and similarity < 0.95)
+                    or similarity < 0.85
+                )
+                if (true_response.status_code < 500 and false_response.status_code < 500
+                        and materially_different):
+                    result['potentially_vulnerable'] = True
+                    result['evidence'].append({
+                        'type': 'true_false_response_difference',
+                        'baseline_status': baseline.status_code,
+                        'status_codes': [true_response.status_code, false_response.status_code],
+                        'length_delta': length_delta,
+                        'similarity': round(similarity, 3),
+                    })
+                    break
+            return result
+        except Exception:
+            result['inconclusive'] = True
+            return result
     
     # ==================== Batch Processing ====================
     
     def process_urls_in_batches(self, urls: List[str], batch_size: int = 50,
-                                operation: str = 'sqli') -> Dict:
+                                operation: str = 'sqli', cancel_event: Optional[Event] = None,
+                                progress_callback=None) -> Dict:
         """
         Process URLs in batches for memory efficiency
         
@@ -432,13 +532,20 @@ class FastScanner:
         all_results = {}
         
         for i in range(0, len(urls), batch_size):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             batch = urls[i:i + batch_size]
             batch_num = i // batch_size + 1
             
             self.logger.info(f"Processing batch {batch_num}/{total_batches} ({len(batch)} URLs)")
             
             if operation == 'sqli':
-                batch_results = self.scan_urls_for_sqli_parallel(batch)
+                def batch_progress(current, _total, message):
+                    if progress_callback:
+                        progress_callback(i + current, len(urls), message)
+                batch_results = self.scan_urls_for_sqli_parallel(
+                    batch, cancel_event=cancel_event, progress_callback=batch_progress
+                )
             elif operation == 'alive':
                 batch_results = self.check_urls_alive_parallel(batch)
             elif operation == 'info':
@@ -449,8 +556,12 @@ class FastScanner:
             all_results.update(batch_results)
             
             # Small delay between batches
-            if i + batch_size < len(urls):
+            if i + batch_size < len(urls) and not (cancel_event and cancel_event.is_set()):
                 time.sleep(0.5)
+
+        for url in urls:
+            if url not in all_results:
+                all_results[url] = self._cancelled_result(url)
         
         return all_results
     

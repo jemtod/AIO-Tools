@@ -4,11 +4,14 @@ Handles Google dorking and vulnerability scanning with multiple search engines
 """
 
 import re
+import csv
+import json
 from typing import List, Dict, Tuple, Optional
 from datetime import datetime
 import requests
 import time
 from urllib.parse import urljoin, quote_plus
+from difflib import SequenceMatcher
 from .progress_logger import ProgressLogger, LogLevel
 
 try:
@@ -203,7 +206,7 @@ class DorkScanner:
         }
     
     def test_sql_injection_payloads(self, url: str) -> Dict[str, any]:
-        """Test SQL injection payloads by injecting into actual parameters"""
+        """Compare paired true/false probes and report evidence separately."""
         
         # Parse URL to find parameters
         from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
@@ -216,119 +219,140 @@ class DorkScanner:
             return {
                 'url': url,
                 'tested_payloads': [],
-                'vulnerable': False
+                'vulnerable': False,
+                'potentially_vulnerable': False,
+                'status': 'not_testable',
+                'confidence': 'none',
+                'evidence': [],
             }
         
-        # Simple payloads for testing
-        payloads = [
-            "' OR '1'='1' -- -",
-            "' OR 1=1 -- -",
-            "1' AND '1'='1",
-        ]
-        
         tested_payloads = []
-        vulnerable = False
-        
+        evidence = []
+        potential = False
+        inconclusive = False
+        sql_error_patterns = (
+            r"you have an error in your sql syntax",
+            r"mysql_(?:fetch|num_rows|query|error)",
+            r"mysqli?_.*error",
+            r"postgresql.*error",
+            r"pg_query\(\)",
+            r"sqlite(?:3)?\.OperationalError",
+            r"ora-\d{5}",
+            r"sqlstate\[\w+\]",
+            r"unclosed quotation mark after the character string",
+            r"syntax error at or near",
+        )
+
         try:
-            # Get baseline response
-            baseline = requests.get(url, timeout=2, proxies=self.proxies)
-            baseline_text = baseline.text.lower()
-            baseline_length = len(baseline.text)
-        except:
-            baseline_text = ""
-            baseline_length = 0
-        
-        # Inject payload into first parameter
-        for param_name in list(params.keys())[:1]:  # Test first parameter
+            baseline = requests.get(url, timeout=5, proxies=self.proxies)
+        except requests.RequestException as exc:
+            return {
+                'url': url,
+                'tested_payloads': [],
+                'vulnerable': False,
+                'potentially_vulnerable': False,
+                'status': 'inconclusive',
+                'confidence': 'none',
+                'evidence': [],
+                'error': str(exc),
+            }
+
+        baseline_text = baseline.text[:20000]
+        baseline_errors = self._match_sql_error_patterns(baseline_text, sql_error_patterns)
+        probe_pairs = (
+            ("' OR '1'='1", "' OR '1'='2"),
+            ("' OR 1=1 -- -", "' OR 1=2 -- -"),
+        )
+
+        # Keep the scan bounded and test one query parameter at a time.
+        for param_name in list(params.keys())[:1]:
             original_value = params[param_name][0]
-            
-            for payload in payloads:
-                if vulnerable:
-                    break
-                
-                # Create test parameter
-                test_params = params.copy()
-                test_params[param_name] = [original_value + payload]
-                
-                # Reconstruct URL
-                test_query = urlencode(test_params, doseq=True)
-                test_url = urlunparse((
-                    parsed.scheme,
-                    parsed.netloc,
-                    parsed.path,
-                    parsed.params,
-                    test_query,
-                    parsed.fragment
-                ))
-                
-                try:
-                    response = requests.get(test_url, timeout=2, proxies=self.proxies)
-                    response_text = response.text.lower()
-                    response_length = len(response.text)
-                    
-                    # Check for SQL errors in response
-                    sql_errors = [
-                        'sql syntax error',
-                        'mysql_fetch_array',
-                        'mysql_num_rows',
-                        'you have an error in your sql',
-                        'syntax error',
-                        'database error',
-                        'sql.*error',
-                        'fatal error',
-                        'warning.*mysql',
-                    ]
-                    
-                    has_error = any(
-                        re.search(err, response_text, re.IGNORECASE) 
-                        for err in sql_errors
-                    )
-                    
-                    # Check for indicators
-                    if has_error or response.status_code == 500:
-                        # SQL error found
-                        vulnerable = True
+            for true_probe, false_probe in probe_pairs:
+                pair_responses = []
+                for probe in (true_probe, false_probe):
+                    test_params = params.copy()
+                    test_params[param_name] = [original_value + probe]
+                    test_url = urlunparse((
+                        parsed.scheme, parsed.netloc, parsed.path,
+                        parsed.params, urlencode(test_params, doseq=True), parsed.fragment
+                    ))
+                    try:
+                        response = requests.get(test_url, timeout=5, proxies=self.proxies)
+                        text = response.text[:20000]
+                        new_errors = [
+                            pattern for pattern in self._match_sql_error_patterns(text, sql_error_patterns)
+                            if pattern not in baseline_errors
+                        ]
+                        if new_errors:
+                            evidence.append({
+                                'type': 'sql_error_signature',
+                                'parameter': param_name,
+                                'patterns': new_errors,
+                                'status_code': response.status_code,
+                            })
+                        pair_responses.append(response)
                         tested_payloads.append({
-                            'payload': payload,
-                            'vulnerable': True,
-                            'reason': 'SQL error in response',
-                            'param': param_name
-                        })
-                    elif response.status_code == 200 and response_length != baseline_length and abs(response_length - baseline_length) > 50:
-                        # Content changed significantly
-                        vulnerable = True
-                        tested_payloads.append({
-                            'payload': payload,
-                            'vulnerable': True,
-                            'reason': 'Response content changed',
+                            'payload': probe,
                             'param': param_name,
-                            'length_diff': response_length - baseline_length
+                            'status_code': response.status_code,
+                            'response_length': len(text),
+                            'vulnerable': bool(new_errors),
+                            'potentially_vulnerable': False,
                         })
-                    else:
+                    except requests.Timeout:
+                        inconclusive = True
                         tested_payloads.append({
-                            'payload': payload,
-                            'vulnerable': False,
-                            'reason': 'No SQL error',
-                            'param': param_name
+                            'payload': probe, 'param': param_name,
+                            'vulnerable': False, 'potentially_vulnerable': False,
+                            'reason': 'Request timed out; result is inconclusive',
                         })
-                        
-                except requests.Timeout:
-                    # Timeout = possible time-based injection
-                    vulnerable = True
-                    tested_payloads.append({
-                        'payload': payload,
-                        'vulnerable': True,
-                        'reason': 'Request timeout (time-based SQLi)',
-                        'param': param_name
-                    })
-                except Exception as e:
-                    pass
-        
+                    except requests.RequestException as exc:
+                        inconclusive = True
+                        tested_payloads.append({
+                            'payload': probe, 'param': param_name,
+                            'vulnerable': False, 'potentially_vulnerable': False,
+                            'reason': f'Request failed: {exc}',
+                        })
+
+                if len(pair_responses) == 2:
+                    true_response, false_response = pair_responses
+                    true_text, false_text = true_response.text[:20000], false_response.text[:20000]
+                    length_delta = abs(len(true_text) - len(false_text))
+                    threshold = max(100, int(max(len(true_text), len(false_text)) * 0.1))
+                    similarity = SequenceMatcher(None, true_text, false_text, autojunk=False).ratio()
+                    materially_different = (
+                        (length_delta > threshold and similarity < 0.95)
+                        or similarity < 0.85
+                    )
+                    if (true_response.status_code < 500 and false_response.status_code < 500
+                            and materially_different):
+                        potential = True
+                        evidence.append({
+                            'type': 'true_false_response_difference',
+                            'parameter': param_name,
+                            'length_delta': length_delta,
+                            'similarity': round(similarity, 3),
+                            'status_codes': [true_response.status_code, false_response.status_code],
+                        })
+
+        confirmed = any(item['type'] == 'sql_error_signature' for item in evidence)
+        status = 'confirmed' if confirmed else (
+            'potential' if potential else ('inconclusive' if inconclusive else 'not_detected')
+        )
         return {
             'url': url,
             'tested_payloads': tested_payloads,
-            'vulnerable': vulnerable
+            'vulnerable': confirmed,
+            'potentially_vulnerable': potential,
+            'status': status,
+            'confidence': 'high' if confirmed else ('medium' if potential else ('none' if inconclusive else 'low')),
+            'evidence': evidence,
         }
+
+    @staticmethod
+    def _match_sql_error_patterns(text: str, patterns) -> List[str]:
+        """Return specific SQL error signatures present in a response."""
+        return [pattern for pattern in patterns if re.search(pattern, text, re.IGNORECASE)]
     
     def check_sql_errors(self, url: str) -> Dict[str, any]:
         """Check for SQL error messages in initial response"""
@@ -339,32 +363,16 @@ class DorkScanner:
             
             # Comprehensive SQL error patterns
             sql_errors = [
-                # MySQL
                 r"you have an error in your sql syntax",
-                r"mysql_fetch_array\(\)",
-                r"mysql_num_rows\(\)",
-                r"mysql_error\(\)",
-                r"mysql.*error",
-                # Generic SQL
-                r"sql syntax error",
-                r"sql.*error",
-                r"syntax error.*near",
-                # PostgreSQL
+                r"mysql_(?:fetch|num_rows|query|error)",
+                r"mysqli_sql_exception",
                 r"postgresql.*error",
                 r"pg_query\(\)",
-                # Oracle
-                r"oracle.*error|ora-\d{5}",
-                # MSSQL
-                r"mssql.*error|sql server",
-                # SQLite
-                r"sqlite.*error",
-                # Generic database
-                r"database error",
-                r"fatal error",
-                r"sqlstate\[",
-                r"query.*error",
-                r"access denied",
-                r"warning.*mysql",
+                r"sqlite(?:3)?\.OperationalError",
+                r"ora-\d{5}",
+                r"sqlstate\[\w+\]",
+                r"unclosed quotation mark after the character string",
+                r"syntax error at or near",
             ]
             
             found_errors = []
@@ -372,9 +380,13 @@ class DorkScanner:
                 if re.search(pattern, content, re.IGNORECASE):
                     found_errors.append(pattern)
             
+            found = len(found_errors) > 0
             return {
                 'url': url,
-                'has_sql_errors': len(found_errors) > 0,
+                'has_sql_errors': found,
+                'status': 'indication' if found else 'not_detected',
+                'confidence': 'low' if found else 'none',
+                'evidence': [{'type': 'sql_error_signature', 'pattern': p} for p in found_errors],
                 'error_patterns': found_errors,
                 'response_code': response_code,
                 'error_count': len(found_errors),
@@ -384,7 +396,11 @@ class DorkScanner:
             return {
                 'url': url,
                 'has_sql_errors': False,
-                'error_patterns': []
+                'status': 'inconclusive',
+                'confidence': 'none',
+                'evidence': [],
+                'error_patterns': [],
+                'error': str(e),
             }
     
     # ==================== URL Collection ====================
@@ -394,10 +410,32 @@ class DorkScanner:
             'url': url,
             'type': vulnerability_type,
             'severity': severity,
+            'status': 'user_reported',
+            'confidence': 'unknown',
+            'evidence': [],
             'timestamp': datetime.now().isoformat(),
             'analysis': self.detect_sql_injection_patterns(url)
         }
         self.vulnerable_urls.append(record)
+
+    def record_scan_result(self, result: Dict[str, any],
+                           vulnerability_type: str = 'SQL injection') -> Optional[Dict]:
+        """Store evidence-backed findings for later review and export."""
+        status = result.get('status')
+        if status not in {'confirmed', 'potential', 'indication', 'inconclusive', 'not_testable'} or not result.get('url'):
+            return None
+        record = {
+            'url': result['url'],
+            'type': vulnerability_type,
+            'severity': 'High' if status == 'confirmed' else 'Review',
+            'status': status,
+            'confidence': result.get('confidence', 'none'),
+            'evidence': result.get('evidence', []),
+            'timestamp': datetime.now().isoformat(),
+            'analysis': self.detect_sql_injection_patterns(result['url']),
+        }
+        self.vulnerable_urls.append(record)
+        return record
     
     def get_vulnerable_urls(self) -> List[Dict]:
         """Get list of vulnerable URLs"""
@@ -408,28 +446,35 @@ class DorkScanner:
         try:
             if format_type == 'txt':
                 with open(filepath, 'w', encoding='utf-8') as f:
-                    f.write("Vulnerable URLs Report\n")
+                    f.write("Scan Findings Report\n")
                     f.write("=" * 50 + "\n\n")
                     for record in self.vulnerable_urls:
                         f.write(f"URL: {record['url']}\n")
                         f.write(f"Type: {record['type']}\n")
                         f.write(f"Severity: {record['severity']}\n")
+                        f.write(f"Status: {record.get('status', 'user_reported')}\n")
+                        f.write(f"Confidence: {record.get('confidence', 'unknown')}\n")
                         f.write(f"Timestamp: {record['timestamp']}\n")
                         f.write(f"Risk Level: {record['analysis']['risk_level']}\n")
                         f.write(f"Issues: {', '.join(record['analysis']['issues'])}\n")
+                        f.write(f"Evidence: {json.dumps(record.get('evidence', []), ensure_ascii=False)}\n")
                         f.write("-" * 50 + "\n\n")
             
             elif format_type == 'csv':
-                import csv
                 with open(filepath, 'w', newline='', encoding='utf-8') as f:
-                    writer = csv.DictWriter(f, fieldnames=['url', 'type', 'severity', 'risk_level', 'timestamp'])
+                    fields = ['url', 'type', 'severity', 'status', 'confidence',
+                              'risk_level', 'evidence', 'timestamp']
+                    writer = csv.DictWriter(f, fieldnames=fields)
                     writer.writeheader()
                     for record in self.vulnerable_urls:
                         writer.writerow({
                             'url': record['url'],
                             'type': record['type'],
                             'severity': record['severity'],
+                            'status': record.get('status', 'user_reported'),
+                            'confidence': record.get('confidence', 'unknown'),
                             'risk_level': record['analysis']['risk_level'],
+                            'evidence': json.dumps(record.get('evidence', []), ensure_ascii=False),
                             'timestamp': record['timestamp']
                         })
             

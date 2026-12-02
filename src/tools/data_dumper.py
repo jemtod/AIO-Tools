@@ -6,6 +6,7 @@ Handles data extraction and export from various sources
 import json
 import csv
 import sqlite3
+import math
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from datetime import datetime
@@ -17,6 +18,31 @@ class DataDumper:
     def __init__(self):
         self.last_dump = None
         self.dump_history = []
+
+    @staticmethod
+    def _sql_identifier(identifier: str) -> str:
+        """Quote an SQL identifier using standard double-quote escaping."""
+        if not isinstance(identifier, str) or not identifier or "\x00" in identifier:
+            raise ValueError("SQL table and column names must be non-empty strings")
+        return '"' + identifier.replace('"', '""') + '"'
+
+    @staticmethod
+    def _sql_literal(value: Any) -> str:
+        """Render a Python value as a SQL literal without executing it."""
+        if value is None:
+            return "NULL"
+        if isinstance(value, bool):
+            return "1" if value else "0"
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError("SQL export does not support non-finite float values")
+            return repr(value)
+        if isinstance(value, bytes):
+            return "X'" + value.hex() + "'"
+        # Dates, decimals, and other scalar values are exported as text.
+        return "'" + str(value).replace("'", "''") + "'"
         
     def export_to_json(self, data: List[Dict], filename: str) -> bool:
         """Export data to JSON format"""
@@ -36,16 +62,18 @@ class DataDumper:
     def export_to_csv(self, data: List[Dict], filename: str) -> bool:
         """Export data to CSV format"""
         try:
-            if not data:
-                return False
-                
             output_path = Path(filename)
             output_path.parent.mkdir(parents=True, exist_ok=True)
+
+            fieldnames = list(dict.fromkeys(
+                key for row in data for key in row.keys()
+            )) if data else []
             
             with open(output_path, 'w', newline='', encoding='utf-8') as f:
-                writer = csv.DictWriter(f, fieldnames=data[0].keys())
-                writer.writeheader()
-                writer.writerows(data)
+                if fieldnames:
+                    writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+                    writer.writeheader()
+                    writer.writerows(data)
             
             self._record_dump("CSV", filename, len(data))
             return True
@@ -57,27 +85,27 @@ class DataDumper:
                      filename: str) -> bool:
         """Export data to SQL INSERT statements"""
         try:
+            quoted_table = self._sql_identifier(table_name)
             output_path = Path(filename)
             output_path.parent.mkdir(parents=True, exist_ok=True)
             
             with open(output_path, 'w', encoding='utf-8') as f:
                 if not data:
-                    return False
+                    f.write("-- No rows to export.\n")
+                    self._record_dump("SQL", filename, 0)
+                    return True
                 
-                columns = list(data[0].keys())
+                columns = list(dict.fromkeys(key for row in data for key in row.keys()))
+                if not columns:
+                    raise ValueError("Rows must include at least one column")
+                if not all(isinstance(column, str) for column in columns):
+                    raise ValueError("Column names must be strings")
+                quoted_columns = ", ".join(self._sql_identifier(column) for column in columns)
                 f.write(f"-- Dumped at {datetime.now().isoformat()}\n\n")
-                f.write(f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES\n")
+                f.write(f"INSERT INTO {quoted_table} ({quoted_columns}) VALUES\n")
                 
                 for i, row in enumerate(data):
-                    values = []
-                    for col in columns:
-                        val = row.get(col)
-                        if val is None:
-                            values.append("NULL")
-                        elif isinstance(val, str):
-                            values.append(f"'{val.replace(chr(39), chr(39)*2)}'")
-                        else:
-                            values.append(str(val))
+                    values = [self._sql_literal(row.get(col)) for col in columns]
                     
                     separator = "," if i < len(data) - 1 else ";"
                     f.write(f"({', '.join(values)}){separator}\n")

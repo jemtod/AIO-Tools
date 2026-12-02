@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QTableWidget, QTableWidgetItem, QSplitter
 )
 from PyQt6.QtCore import Qt
-from tools import DatabaseExplorer
+from src.tools import DatabaseExplorer, DataDumper
 
 
 class DatabaseExplorerUI(QWidget):
@@ -18,6 +18,7 @@ class DatabaseExplorerUI(QWidget):
     def __init__(self):
         super().__init__()
         self.explorer = DatabaseExplorer()
+        self.data_dumper = DataDumper()
         self.init_ui()
     
     def init_ui(self):
@@ -211,7 +212,7 @@ class DatabaseExplorerUI(QWidget):
         table_name = current_item.text()
         
         # File dialog
-        file_path, _ = QFileDialog.getSaveFileName(
+        file_path, selected_filter = QFileDialog.getSaveFileName(
             self, "Export Table", f"{table_name}.json",
             "JSON Files (*.json);;CSV Files (*.csv);;SQL Files (*.sql)"
         )
@@ -219,21 +220,31 @@ class DatabaseExplorerUI(QWidget):
         if not file_path:
             return
         
+        filters = {
+            "JSON Files (*.json)": (".json", self.data_dumper.export_to_json),
+            "CSV Files (*.csv)": (".csv", self.data_dumper.export_to_csv),
+            "SQL Files (*.sql)": (
+                ".sql",
+                lambda rows, path: self.data_dumper.export_to_sql(rows, table_name, path),
+            ),
+        }
+        if selected_filter not in filters:
+            selected_filter = "JSON Files (*.json)"
+        extension, exporter = filters[selected_filter]
+        if not file_path.lower().endswith((".json", ".csv", ".sql")):
+            file_path += extension
+        elif not file_path.lower().endswith(extension):
+            QMessageBox.warning(
+                self, "Unsupported format",
+                f"The selected format requires a {extension} file extension."
+            )
+            return
+
         try:
             data = self.explorer.export_table(table_name)
-            
-            if file_path.endswith('.json'):
-                import json
-                with open(file_path, 'w') as f:
-                    json.dump(data, f, indent=2, default=str)
-            elif file_path.endswith('.csv'):
-                import csv
-                if data:
-                    with open(file_path, 'w', newline='') as f:
-                        writer = csv.DictWriter(f, fieldnames=data[0].keys())
-                        writer.writeheader()
-                        writer.writerows(data)
-            
+            if not exporter(data, file_path):
+                QMessageBox.critical(self, "Export failed", "The table could not be exported.")
+                return
             QMessageBox.information(self, "Success", f"Exported {len(data)} records")
         except Exception as e:
             QMessageBox.critical(self, "Error", str(e))
@@ -249,8 +260,12 @@ class DatabaseExplorerUI(QWidget):
         layout = QVBoxLayout()
         
         query_edit = QTextEdit()
-        query_edit.setPlaceholderText("Enter SQL query...")
+        query_edit.setPlaceholderText("Enter a read query, for example: SELECT * FROM my_table LIMIT 50")
         layout.addWidget(query_edit)
+        layout.addWidget(QLabel(
+            "Queries are read-only by default. If a query attempts to change data, "
+            "you will be asked before it runs."
+        ))
         
         btn_layout = QHBoxLayout()
         execute_btn = QPushButton("Execute")
@@ -265,6 +280,16 @@ class DatabaseExplorerUI(QWidget):
             
             try:
                 success, result = self.explorer.execute_query(query)
+                if not success and self.explorer.query_write_blocked:
+                    reply = QMessageBox.question(
+                        dialog,
+                        "Confirm database change",
+                        "This query attempts to modify the database. Run it anyway?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if reply == QMessageBox.StandardButton.Yes:
+                        success, result = self.explorer.execute_query(query, allow_write=True)
                 if success:
                     result_text.setText(str(result))
                 else:

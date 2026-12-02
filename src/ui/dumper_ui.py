@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QSpinBox
 )
 from PyQt6.QtCore import Qt
-from tools import DataDumper
+from src.tools import DataDumper
 
 
 class DataDumperUI(QWidget):
